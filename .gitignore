@@ -1,0 +1,26 @@
+# Gradle / Android build outputs & caches
+.gradle/
+build/
+/app/build/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+captures/
+
+# Built application files
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Local configuration & IDE files
+local.properties
+*.iml
+.idea/
+
+# OS / temporary / log files
+.DS_Store
+Thumbs.db
+*.log
+*.hprof

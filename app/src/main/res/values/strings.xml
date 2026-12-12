@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">セッションタイマー</string>
+    <string name="accessibility_service_label">セッションタイマー監視サービス</string>
+    <string name="accessibility_service_description">指定したアプリの連続表示時間を計測し、設定時間を超えた際に警告通知とホーム画面への自動復帰を行います。画面の内容や入力内容は収集・送信しません。</string>
+    <string name="notification_channel_name">連続利用の警告</string>
+    <string name="notification_channel_description">監視対象アプリの連続利用が制限時間に達した際のヘッドアップ警告通知です。</string>
+</resources>
