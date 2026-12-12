@@ -38,6 +38,9 @@ class SessionMonitorService : AccessibilityService() {
     private var activeTargetLabel: String = ""
     private var isExtendedSession: Boolean = false
     private var currentSessionMinutes: Int = SettingsRepository.DEFAULT_LIMIT_MINUTES
+    private var sessionStartedAtElapsedRealtimeMs: Long = 0L
+    private var sessionTriggerAtElapsedRealtimeMs: Long = 0L
+    private var warningReturnHomeAtElapsedRealtimeMs: Long = 0L
     private var lastEventPackage: String? = null
     private var isScreenReceiverRegistered: Boolean = false
 
@@ -53,11 +56,58 @@ class SessionMonitorService : AccessibilityService() {
         onNonTargetDebounceExpired()
     }
 
+    private val statusTickRunnable = object : Runnable {
+        override fun run() {
+            val settings = settingsRepository.current
+            if (!settings.isServiceEnabled || !isScreenInteractive()) {
+                return
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            when (state) {
+                State.MONITORING -> {
+                    val remainingSeconds =
+                        ((sessionTriggerAtElapsedRealtimeMs - now + 999L) / 1000L).coerceAtLeast(0L)
+                    val elapsedSeconds =
+                        ((now - sessionStartedAtElapsedRealtimeMs) / 1000L).coerceAtLeast(0L)
+                    NotificationHelper.showMonitoringNotification(
+                        context = applicationContext,
+                        appLabel = activeTargetLabel,
+                        remainingSeconds = remainingSeconds,
+                        elapsedSeconds = elapsedSeconds,
+                        isExtended = isExtendedSession,
+                    )
+                    mainHandler.postDelayed(this, STATUS_UPDATE_INTERVAL_MS)
+                }
+
+                State.WARNING -> {
+                    val remainingGraceSeconds =
+                        ((warningReturnHomeAtElapsedRealtimeMs - now + 999L) / 1000L)
+                            .coerceAtLeast(0L)
+                            .toInt()
+                    NotificationHelper.showWarningNotification(
+                        context = applicationContext,
+                        appLabel = activeTargetLabel,
+                        elapsedMinutes = currentSessionMinutes,
+                        remainingGraceSeconds = remainingGraceSeconds,
+                        isExtended = isExtendedSession,
+                        alertUser = false,
+                    )
+                    if (remainingGraceSeconds > 0) {
+                        mainHandler.postDelayed(this, STATUS_UPDATE_INTERVAL_MS)
+                    }
+                }
+
+                State.IDLE -> Unit
+            }
+        }
+    }
+
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    // 画面オフ時はデバウンス無しで即座にキャンセル・リセット
+                    // 画面オフ時はデバウンス無しで即座にキャンセル・リセット（ONなら待機表示へ戻す）
                     mainHandler.post {
                         lastEventPackage = null
                         resetSession()
@@ -72,6 +122,8 @@ class SessionMonitorService : AccessibilityService() {
                         val foregroundPkg = resolveForegroundPackage(fallbackToLastEvent = false)
                         if (foregroundPkg != null && foregroundPkg in settings.monitoredPackages) {
                             handleTargetPackageForeground(foregroundPkg, settings)
+                        } else if (state == State.IDLE) {
+                            NotificationHelper.showStandbyNotification(applicationContext)
                         }
                     }
                 }
@@ -83,11 +135,12 @@ class SessionMonitorService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         settingsRepository = SettingsRepository.getInstance(applicationContext)
-        NotificationHelper.ensureWarningChannel(applicationContext)
+        NotificationHelper.ensureChannels(applicationContext)
         SessionRuntimeState.updateServiceConnected(true)
 
         registerScreenStateReceiver()
         observeSettingsChanges()
+        updateStandbyOrClearNotification(settingsRepository.current)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -96,12 +149,20 @@ class SessionMonitorService : AccessibilityService() {
         }
 
         val eventPkg = event.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return
+
+        // 通知シェード（クイックパネル）や音量バー等のシステムUIへの一時フォーカス移動は無視
+        if (eventPkg == SYSTEM_UI_PACKAGE) {
+            return
+        }
+
         lastEventPackage = eventPkg
 
         val settings = settingsRepository.current
         if (!settings.isServiceEnabled) {
             if (state != State.IDLE) {
-                resetSession()
+                resetSession(clearNotification = true)
+            } else {
+                NotificationHelper.cancelAllNotifications(applicationContext)
             }
             return
         }
@@ -137,14 +198,24 @@ class SessionMonitorService : AccessibilityService() {
         serviceScope.launch {
             settingsRepository.settings.collect { settings ->
                 if (!settings.isServiceEnabled) {
-                    resetSession()
+                    resetSession(clearNotification = true)
                 } else {
                     val currentTarget = activeTargetPackage
                     if (currentTarget != null && currentTarget !in settings.monitoredPackages) {
-                        resetSession()
+                        resetSession(clearNotification = false)
+                    } else if (state == State.IDLE) {
+                        NotificationHelper.showStandbyNotification(applicationContext)
                     }
                 }
             }
+        }
+    }
+
+    private fun updateStandbyOrClearNotification(settings: TimerSettings) {
+        if (settings.isServiceEnabled) {
+            NotificationHelper.showStandbyNotification(applicationContext)
+        } else {
+            NotificationHelper.cancelAllNotifications(applicationContext)
         }
     }
 
@@ -209,7 +280,7 @@ class SessionMonitorService : AccessibilityService() {
 
         val settings = settingsRepository.current
         if (!settings.isServiceEnabled) {
-            resetSession()
+            resetSession(clearNotification = true)
             return
         }
 
@@ -229,16 +300,21 @@ class SessionMonitorService : AccessibilityService() {
         mainHandler.removeCallbacks(limitReachedRunnable)
         mainHandler.removeCallbacks(graceExpiredRunnable)
         mainHandler.removeCallbacks(nonTargetDebounceRunnable)
+        mainHandler.removeCallbacks(statusTickRunnable)
         NotificationHelper.cancelWarningNotification(applicationContext)
 
         val durationMs = durationMinutes * 60_000L
+        val now = SystemClock.elapsedRealtime()
+        val triggerAt = now + durationMs
+
         state = State.MONITORING
         activeTargetPackage = packageName
         activeTargetLabel = appLabel
         isExtendedSession = isExtended
         currentSessionMinutes = durationMinutes
+        sessionStartedAtElapsedRealtimeMs = now
+        sessionTriggerAtElapsedRealtimeMs = triggerAt
 
-        val triggerAt = SystemClock.elapsedRealtime() + durationMs
         SessionRuntimeState.updatePhase(
             SessionPhase.Monitoring(
                 packageName = packageName,
@@ -248,7 +324,16 @@ class SessionMonitorService : AccessibilityService() {
             )
         )
 
+        NotificationHelper.showMonitoringNotification(
+            context = applicationContext,
+            appLabel = appLabel,
+            remainingSeconds = durationMs / 1000L,
+            elapsedSeconds = 0L,
+            isExtended = isExtended,
+        )
+
         mainHandler.postDelayed(limitReachedRunnable, durationMs)
+        mainHandler.postDelayed(statusTickRunnable, STATUS_UPDATE_INTERVAL_MS)
     }
 
     private fun onLimitTimeReached() {
@@ -272,17 +357,22 @@ class SessionMonitorService : AccessibilityService() {
 
         val graceSeconds = settings.graceSeconds
         val graceMs = graceSeconds * 1000L
+        val returnHomeAt = SystemClock.elapsedRealtime() + graceMs
         state = State.WARNING
+        warningReturnHomeAtElapsedRealtimeMs = returnHomeAt
+
+        mainHandler.removeCallbacks(statusTickRunnable)
+        NotificationHelper.cancelStatusNotification(applicationContext)
 
         NotificationHelper.showWarningNotification(
             context = applicationContext,
             appLabel = appLabel,
             elapsedMinutes = currentSessionMinutes,
-            graceSeconds = graceSeconds,
+            remainingGraceSeconds = graceSeconds,
             isExtended = isExtendedSession,
+            alertUser = true,
         )
 
-        val returnHomeAt = SystemClock.elapsedRealtime() + graceMs
         SessionRuntimeState.updatePhase(
             SessionPhase.Warning(
                 packageName = foregroundPkg,
@@ -293,6 +383,7 @@ class SessionMonitorService : AccessibilityService() {
 
         mainHandler.removeCallbacks(graceExpiredRunnable)
         mainHandler.postDelayed(graceExpiredRunnable, graceMs)
+        mainHandler.postDelayed(statusTickRunnable, STATUS_UPDATE_INTERVAL_MS)
     }
 
     private fun onGracePeriodExpired() {
@@ -336,18 +427,32 @@ class SessionMonitorService : AccessibilityService() {
         )
     }
 
-    private fun resetSession() {
+    private fun pauseMonitoring() {
+        settingsRepository.setServiceEnabled(false)
+        resetSession(clearNotification = true)
+    }
+
+    private fun resetSession(clearNotification: Boolean = !settingsRepository.current.isServiceEnabled) {
         mainHandler.removeCallbacks(limitReachedRunnable)
         mainHandler.removeCallbacks(graceExpiredRunnable)
         mainHandler.removeCallbacks(nonTargetDebounceRunnable)
-
-        NotificationHelper.cancelWarningNotification(applicationContext)
+        mainHandler.removeCallbacks(statusTickRunnable)
 
         state = State.IDLE
         activeTargetPackage = null
         activeTargetLabel = ""
         isExtendedSession = false
+        sessionStartedAtElapsedRealtimeMs = 0L
+        sessionTriggerAtElapsedRealtimeMs = 0L
+        warningReturnHomeAtElapsedRealtimeMs = 0L
         SessionRuntimeState.updatePhase(SessionPhase.Idle)
+
+        if (clearNotification) {
+            NotificationHelper.cancelAllNotifications(applicationContext)
+        } else {
+            NotificationHelper.cancelWarningNotification(applicationContext)
+            NotificationHelper.showStandbyNotification(applicationContext)
+        }
     }
 
     private fun isForegroundMonitored(settings: TimerSettings): Boolean {
@@ -357,16 +462,20 @@ class SessionMonitorService : AccessibilityService() {
 
     /**
      * 画面最前面にあるアクティブウィンドウのパッケージ名を取得する。
-     * 音量バーやIMEなどフォーカスを奪わないオーバーレイ表示時は背後の対象アプリが維持され、
-     * 通知シェードを引き下げたままの場合や別アプリ・ホーム遷移時は対象外パッケージが返る。
+     * 音量バー・IME・通知シェード（com.android.systemui）などのシステムUI表示時は
+     * 背後の監視対象アプリが維持されているものとして扱う。
      */
     private fun resolveForegroundPackage(fallbackToLastEvent: Boolean): String? {
         val activeRootPkg = runCatching {
             rootInActiveWindow?.packageName?.toString()?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
-        if (activeRootPkg != null) {
+        if (activeRootPkg != null && activeRootPkg != SYSTEM_UI_PACKAGE) {
             return activeRootPkg
+        }
+
+        if (activeRootPkg == SYSTEM_UI_PACKAGE && activeTargetPackage != null) {
+            return activeTargetPackage
         }
 
         return if (fallbackToLastEvent) lastEventPackage else null
@@ -379,9 +488,9 @@ class SessionMonitorService : AccessibilityService() {
 
     private fun cleanup() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            resetSession()
+            resetSession(clearNotification = true)
         } else {
-            mainHandler.post { resetSession() }
+            mainHandler.post { resetSession(clearNotification = true) }
         }
         unregisterScreenStateReceiver()
         serviceScope.cancel()
@@ -392,6 +501,9 @@ class SessionMonitorService : AccessibilityService() {
     }
 
     companion object {
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        private const val STATUS_UPDATE_INTERVAL_MS = 1000L
+
         @Volatile
         private var instance: SessionMonitorService? = null
 
@@ -399,6 +511,13 @@ class SessionMonitorService : AccessibilityService() {
             val service = instance ?: return
             service.mainHandler.post {
                 service.extendActiveSession()
+            }
+        }
+
+        fun requestPauseMonitoring() {
+            val service = instance ?: return
+            service.mainHandler.post {
+                service.pauseMonitoring()
             }
         }
     }

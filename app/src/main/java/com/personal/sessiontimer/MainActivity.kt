@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         settingsRepository = SettingsRepository.getInstance(applicationContext)
-        NotificationHelper.ensureWarningChannel(applicationContext)
+        NotificationHelper.ensureChannels(applicationContext)
 
         setContent {
             SessionTimerTheme {

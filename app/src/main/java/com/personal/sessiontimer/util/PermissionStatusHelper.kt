@@ -43,7 +43,7 @@ object PermissionStatusHelper {
 
     fun checkAll(context: Context): SystemSetupState {
         // チャンネルの重要度を正確に判定するため先に作成しておく
-        NotificationHelper.ensureWarningChannel(context)
+        NotificationHelper.ensureChannels(context)
         return SystemSetupState(
             isAccessibilityEnabled = isAccessibilityServiceEnabled(context),
             notificationState = getNotificationPermissionState(context),
