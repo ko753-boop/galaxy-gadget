@@ -245,6 +245,7 @@ object NotificationHelper {
 
     private fun createExtendPendingIntent(context: Context): PendingIntent {
         val extendIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            setPackage(context.packageName)
             action = NotificationActionReceiver.ACTION_EXTEND_SESSION
         }
         return PendingIntent.getBroadcast(
@@ -257,6 +258,7 @@ object NotificationHelper {
 
     private fun createPausePendingIntent(context: Context): PendingIntent {
         val pauseIntent = Intent(context, NotificationActionReceiver::class.java).apply {
+            setPackage(context.packageName)
             action = NotificationActionReceiver.ACTION_PAUSE_MONITORING
         }
         return PendingIntent.getBroadcast(
