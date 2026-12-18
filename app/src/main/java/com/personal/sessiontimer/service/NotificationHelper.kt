@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.RingtoneManager
 import android.os.Build
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.personal.sessiontimer.MainActivity
@@ -19,9 +20,11 @@ import com.personal.sessiontimer.data.SettingsRepository
 
 object NotificationHelper {
 
-    // チャンネルA: 常駐ステータス・タイマー表示用（音なし・バイブなし・ポップアップなし）
-    const val STATUS_CHANNEL_ID = "session_status_channel"
+    // チャンネルA: 常駐ステータス・タイマー・停止中表示用（IMPORTANCE_MIN: 音なし・バイブなし・時計横アイコンなし）
+    private const val LEGACY_STATUS_CHANNEL_ID = "session_status_channel"
+    const val STATUS_CHANNEL_ID = "session_status_silent_channel"
     const val STATUS_NOTIFICATION_ID = 1002
+    const val DISABLED_NOTIFICATION_ID = 1003
 
     // チャンネルB: 制限時間到達時の警告アラート用（音あり・バイブあり・ヘッドアップ通知あり）
     const val WARNING_CHANNEL_ID = "session_warning_channel"
@@ -30,6 +33,7 @@ object NotificationHelper {
     private const val REQUEST_CODE_OPEN_APP = 100
     private const val REQUEST_CODE_EXTEND = 101
     private const val REQUEST_CODE_PAUSE = 102
+    private const val REQUEST_CODE_OPEN_ACCESSIBILITY = 103
 
     private val VIBRATION_PATTERN = longArrayOf(0L, 250L, 120L, 250L)
 
@@ -40,12 +44,16 @@ object NotificationHelper {
 
     fun ensureStatusChannel(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        // 旧IMPORTANCE_LOWチャンネルが残っていれば削除し、IMPORTANCE_MINチャンネルへ統一
+        if (nm.getNotificationChannel(LEGACY_STATUS_CHANNEL_ID) != null) {
+            nm.deleteNotificationChannel(LEGACY_STATUS_CHANNEL_ID)
+        }
         if (nm.getNotificationChannel(STATUS_CHANNEL_ID) != null) return
 
         val channel = NotificationChannel(
             STATUS_CHANNEL_ID,
             context.getString(R.string.notification_status_channel_name),
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_MIN
         ).apply {
             description = context.getString(R.string.notification_status_channel_description)
             enableVibration(false)
@@ -87,6 +95,7 @@ object NotificationHelper {
 
     fun showStandbyNotification(context: Context) {
         ensureStatusChannel(context)
+        cancelDisabledNotification(context)
         if (!hasPostNotificationPermission(context)) return
 
         val notification = NotificationCompat.Builder(context, STATUS_CHANNEL_ID)
@@ -97,7 +106,7 @@ object NotificationHelper {
                 NotificationCompat.BigTextStyle()
                     .bigText("Session Timer 監視待機中（対象アプリを開くと計測開始）")
             )
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
@@ -125,6 +134,7 @@ object NotificationHelper {
         isExtended: Boolean,
     ) {
         ensureStatusChannel(context)
+        cancelDisabledNotification(context)
         if (!hasPostNotificationPermission(context)) return
 
         val stateLabel = if (isExtended) "延長視聴中" else "視聴中"
@@ -136,7 +146,7 @@ object NotificationHelper {
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(title))
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
@@ -154,6 +164,34 @@ object NotificationHelper {
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.notify(STATUS_NOTIFICATION_ID, notification)
+    }
+
+    fun showDisabledNotification(context: Context) {
+        ensureStatusChannel(context)
+        cancelActiveNotifications(context)
+        if (!hasPostNotificationPermission(context)) return
+
+        val title = "Session Timer 停止中（戻し忘れ注意）"
+        val text = "タップしてユーザー補助をオンに戻してください"
+
+        val notification = NotificationCompat.Builder(context, STATUS_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_timer)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .setContentIntent(createOpenAccessibilitySettingsPendingIntent(context))
+            .build()
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(DISABLED_NOTIFICATION_ID, notification)
     }
 
     fun showWarningNotification(
@@ -217,10 +255,22 @@ object NotificationHelper {
         nm.cancel(WARNING_NOTIFICATION_ID)
     }
 
+    fun cancelDisabledNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(DISABLED_NOTIFICATION_ID)
+    }
+
+    fun cancelActiveNotifications(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(STATUS_NOTIFICATION_ID)
+        nm.cancel(WARNING_NOTIFICATION_ID)
+    }
+
     fun cancelAllNotifications(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(STATUS_NOTIFICATION_ID)
         nm.cancel(WARNING_NOTIFICATION_ID)
+        nm.cancel(DISABLED_NOTIFICATION_ID)
     }
 
     private fun hasPostNotificationPermission(context: Context): Boolean {
@@ -239,6 +289,18 @@ object NotificationHelper {
             context,
             REQUEST_CODE_OPEN_APP,
             openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun createOpenAccessibilitySettingsPendingIntent(context: Context): PendingIntent {
+        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        return PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_OPEN_ACCESSIBILITY,
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }

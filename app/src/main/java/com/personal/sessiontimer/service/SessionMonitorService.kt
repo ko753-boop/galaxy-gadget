@@ -43,6 +43,7 @@ class SessionMonitorService : AccessibilityService() {
     private var warningReturnHomeAtElapsedRealtimeMs: Long = 0L
     private var lastEventPackage: String? = null
     private var isScreenReceiverRegistered: Boolean = false
+    private var isCleanedUp: Boolean = false
 
     private val limitReachedRunnable = Runnable {
         onLimitTimeReached()
@@ -134,13 +135,17 @@ class SessionMonitorService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        selfDisabling = false
+        isCleanedUp = false
         settingsRepository = SettingsRepository.getInstance(applicationContext)
         NotificationHelper.ensureChannels(applicationContext)
+        NotificationHelper.cancelDisabledNotification(applicationContext)
         SessionRuntimeState.updateServiceConnected(true)
 
         registerScreenStateReceiver()
         observeSettingsChanges()
         updateStandbyOrClearNotification(settingsRepository.current)
+        SessionTimerTileService.requestTileUpdate(applicationContext)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -185,12 +190,12 @@ class SessionMonitorService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        cleanup()
+        cleanup(showDisabledNotice = true)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        cleanup()
+        cleanup(showDisabledNotice = true)
         super.onDestroy()
     }
 
@@ -486,26 +491,80 @@ class SessionMonitorService : AccessibilityService() {
         return pm.isInteractive
     }
 
-    private fun cleanup() {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            resetSession(clearNotification = true)
-        } else {
-            mainHandler.post { resetSession(clearNotification = true) }
+    private fun disableFromTile() {
+        cleanup(showDisabledNotice = true)
+        disableSelf()
+        mainHandler.postDelayed({ selfDisabling = false }, SELF_DISABLE_SETTLE_MS)
+    }
+
+    private fun stopTimersAndClearState() {
+        mainHandler.removeCallbacks(limitReachedRunnable)
+        mainHandler.removeCallbacks(graceExpiredRunnable)
+        mainHandler.removeCallbacks(nonTargetDebounceRunnable)
+        mainHandler.removeCallbacks(statusTickRunnable)
+
+        state = State.IDLE
+        activeTargetPackage = null
+        activeTargetLabel = ""
+        isExtendedSession = false
+        sessionStartedAtElapsedRealtimeMs = 0L
+        sessionTriggerAtElapsedRealtimeMs = 0L
+        warningReturnHomeAtElapsedRealtimeMs = 0L
+        SessionRuntimeState.updatePhase(SessionPhase.Idle)
+    }
+
+    private fun cleanup(showDisabledNotice: Boolean) {
+        if (isCleanedUp) return
+        isCleanedUp = true
+
+        val performCleanup = {
+            stopTimersAndClearState()
+            if (showDisabledNotice) {
+                NotificationHelper.showDisabledNotification(applicationContext)
+            } else {
+                NotificationHelper.cancelAllNotifications(applicationContext)
+            }
         }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            performCleanup()
+        } else {
+            mainHandler.post(performCleanup)
+        }
+
         unregisterScreenStateReceiver()
         serviceScope.cancel()
         SessionRuntimeState.updateServiceConnected(false)
         if (instance === this) {
             instance = null
         }
+        SessionTimerTileService.requestTileUpdate(applicationContext)
     }
 
     companion object {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val STATUS_UPDATE_INTERVAL_MS = 1000L
+        private const val SELF_DISABLE_SETTLE_MS = 1500L
 
         @Volatile
         private var instance: SessionMonitorService? = null
+
+        @Volatile
+        private var selfDisabling: Boolean = false
+
+        fun isServiceRunning(): Boolean = instance != null && !selfDisabling
+
+        fun isSelfDisabling(): Boolean = selfDisabling
+
+        fun requestDisableSelf(context: Context): Boolean {
+            val service = instance ?: return false
+            selfDisabling = true
+            NotificationHelper.showDisabledNotification(context.applicationContext)
+            service.mainHandler.post {
+                service.disableFromTile()
+            }
+            return true
+        }
 
         fun requestExtendSession() {
             val service = instance ?: return

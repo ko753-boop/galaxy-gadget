@@ -6,5 +6,8 @@
     <string name="notification_channel_name">連続利用の警告</string>
     <string name="notification_channel_description">監視対象アプリの連続利用が制限時間に達した際のヘッドアップ警告通知です。</string>
     <string name="notification_status_channel_name">監視ステータス・タイマー表示</string>
-    <string name="notification_status_channel_description">バックグラウンドでの監視待機状態および残り時間・経過時間を静かに表示します（音・バイブなし）。</string>
+    <string name="notification_status_channel_description">バックグラウンドでの監視待機・計測・停止状態を通知パネル内に静かに表示します（音・バイブ・時計横アイコンなし）。</string>
+    <string name="qs_tile_label">セッションタイマー</string>
+    <string name="qs_tile_subtitle_active">稼働中</string>
+    <string name="qs_tile_subtitle_inactive">停止中</string>
 </resources>
